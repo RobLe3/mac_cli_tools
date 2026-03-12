@@ -1,0 +1,35 @@
+name: Validate Scripts
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax check
+        run: |
+          zsh -n mac-cli-tools.zsh
+          zsh -n scripts/macbook_usage_dashboard.zsh
+          zsh -n scripts/cpu_check.zsh
+          zsh -n scripts/temp_check.zsh
+          zsh -n scripts/enumerate_snapshots.zsh
+          zsh -n scripts/cleanup_idle_utun.zsh
+          zsh -n scripts/system_stats.zsh
+          bash -n scripts/scutil_details.sh
+          zsh -n scripts/macos_system_update.sh
+
+      - name: Help smoke tests
+        run: |
+          zsh mac-cli-tools.zsh --list
+          zsh scripts/macbook_usage_dashboard.zsh --help
+          zsh scripts/cpu_check.zsh --help
+          zsh scripts/temp_check.zsh --help
+          zsh scripts/enumerate_snapshots.zsh --help
+          zsh scripts/system_stats.zsh --help
+          bash scripts/scutil_details.sh --help
+          zsh scripts/macos_system_update.sh --help
+          zsh scripts/cleanup_idle_utun.zsh --help

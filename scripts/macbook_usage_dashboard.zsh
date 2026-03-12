@@ -1,4 +1,4 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 # macbook_usage_dashboard.zsh
 # Version: 4.1
 # Date: 2026-03-12
@@ -21,7 +21,7 @@ export LC_ALL=C
 VERSION="4.1"
 TIMESTAMP="$(date '+%Y-%m-%d %H:%M:%S')"
 CURRENT_YEAR="$(date '+%Y')"
-OUTPUT_FILE="${HOME}/macbook_usage_dashboard.txt"
+OUTPUT_FILE="${HOME}/mac-cli-tools-logs/macbook_usage_dashboard.txt"
 PROFILE_OVERRIDE=""
 USE_COLOR=1
 SHOW_TECHNICAL=0
@@ -133,6 +133,10 @@ parse_args() {
   while (( $# > 0 )); do
     case "$1" in
       --profile)
+        [[ $# -ge 2 ]] || {
+          echo "--profile requires light, typical, or heavy" >&2
+          exit 1
+        }
         PROFILE_OVERRIDE="$2"
         shift 2
         ;;
@@ -141,6 +145,10 @@ parse_args() {
         shift
         ;;
       --output)
+        [[ $# -ge 2 ]] || {
+          echo "--output requires a path" >&2
+          exit 1
+        }
         OUTPUT_FILE="$2"
         shift 2
         ;;
@@ -980,9 +988,6 @@ render_report() {
   if (( SHOW_TECHNICAL )); then
     technical_section
   fi
-
-  echo ""
-  echo "Report saved to $OUTPUT_FILE"
 }
 
 main() {
@@ -993,15 +998,21 @@ main() {
   detect_usage_profile
   resolve_generation_key
   compute_upgrade_pressure
-  build_recommendation
   build_followup_timeline
   build_explainer
 
   local tmp_output
-  tmp_output="$(mktemp)"
+  tmp_output="$(mktemp /tmp/macbook_usage_dashboard.XXXXXX)"
+  trap "rm -f '$tmp_output'" EXIT INT TERM
+  mkdir -p "$(dirname "$OUTPUT_FILE")"
   render_report | tee "$tmp_output"
-  sed -E $'s/\x1B\\[[0-9;]*m//g' "$tmp_output" > "$OUTPUT_FILE"
-  rm -f "$tmp_output"
+  if sed -E $'s/\x1B\\[[0-9;]*m//g' "$tmp_output" > "$OUTPUT_FILE"; then
+    echo ""
+    echo "Report saved to $OUTPUT_FILE"
+  else
+    echo "Failed to write report to $OUTPUT_FILE" >&2
+    exit 1
+  fi
 }
 
 main "$@"

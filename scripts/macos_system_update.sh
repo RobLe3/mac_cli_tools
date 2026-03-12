@@ -1,55 +1,96 @@
-#!/bin/zsh
+#!/usr/bin/env zsh
 #
-# File: macos_system_update_v1.27.sh
+# File: macos_system_update.sh
 # Name: macOS System Update Script
-# Version: 1.27
-# Date: 2025-11-10
-# Author: Madame Calix
+# Version: 1.28
+# Date: 2026-03-12
 #
 # Purpose:
-# This script checks for macOS system updates, shows a clean
-# dashboard of previously installed macOS versions grouped by year,
-# verifies update server connectivity, lists available updates,
-# installs them automatically if present, and schedules a graceful
-# restart when needed.
-#
-# The dashboard output is designed to be compact and readable.
-# It filters out items that are not macOS system updates
-# (for example Safari or Command Line Tools) and normalizes
-# layout inconsistencies in the update history. This ensures
-# that the displayed installed updates are shown in a consistent,
-# chronological, year based format.
-#
-# Example of dashboard output:
-#   2025 (current)
-#   └─ macOS Tahoe 26.1
-#      macOS Tahoe 26.0.1
-#      macOS Tahoe 26
-#      macOS Sequoia 15.6.1
-#   2024
-#   └─ macOS Sequoia 15.0
-#
-# Language output is forced to English for predictable parsing.
+# - show recent macOS system update history
+# - check Apple update connectivity
+# - list available updates
+# - optionally install them
+# - optionally schedule a graceful reboot if one is required
 
 set -euo pipefail
-{ set +x +v 2>/dev/null || true; }  # silence inherited tracing
+{ set +x +v 2>/dev/null || true; }
 
 export LANG=C
 export LC_ALL=C
 
-VERSION="1.27"
+VERSION="1.28"
 NOW="$(/bin/date '+%Y-%m-%d %H:%M:%S')"
 LOG="/tmp/macos_update_$(/bin/date +%Y%m%d_%H%M%S).log"
+CHECK_ONLY=0
+ASSUME_YES=0
+REBOOT_MINUTES=2
+KEEPALIVE_PID=""
 
-section() { printf "\n==> %s\n" "$1"; }
+usage() {
+  cat <<'EOF'
+Usage: macos_system_update.sh [options]
+
+Options:
+  --check-only          Show history and available updates without installing
+  --yes                 Skip confirmation prompts
+  --reboot-minutes N    Schedule reboot after N minutes if needed (default: 2)
+  --help                Show this help text
+EOF
+}
+
+section() {
+  printf "\n==> %s\n" "$1"
+}
+
+require_command() {
+  local cmd="$1"
+  command -v "$cmd" >/dev/null 2>&1 || {
+    printf "Missing required command: %s\n" "$cmd" >&2
+    exit 1
+  }
+}
+
+prompt_yes_no() {
+  local prompt="$1"
+  local default_answer="${2:-N}"
+  local answer
+
+  printf "%s" "$prompt"
+  read -rk 1 answer || answer="$default_answer"
+  printf "\n"
+  [[ "$answer" == [Yy] ]]
+}
+
+cleanup() {
+  if [[ -n "$KEEPALIVE_PID" ]]; then
+    kill "$KEEPALIVE_PID" >/dev/null 2>&1 || true
+  fi
+}
+
+start_sudo_keepalive() {
+  sudo -v || {
+    printf "Sudo failed.\n"
+    exit 1
+  }
+
+  (
+    while true; do
+      sleep 30
+      sudo -n true >/dev/null 2>&1 || exit 0
+    done
+  ) >/dev/null 2>&1 &
+  KEEPALIVE_PID="$!"
+}
 
 spinner() {
-  local pid=$1; shift
+  local pid="$1"
+  shift
   local msg="${*:-Processing updates...}"
   local frames=('|' '/' '-' '\')
   local i=0 cols
+
   cols="$(tput cols 2>/dev/null || echo 80)"
-  while kill -0 "$pid" 2>/dev/null; do
+  while kill -0 "$pid" >/dev/null 2>&1; do
     printf "\r[%s] %s" "${frames[i]}" "$msg"
     (( i = (i + 1) % 4 ))
     sleep 0.1
@@ -58,25 +99,72 @@ spinner() {
 }
 
 schedule_graceful_reboot() {
-  local m="${1:-2}"
-  local note="Updates installed, rebooting in $m minute(s). Save work!"
-  printf "Scheduling reboot in %s minute(s)...\n" "$m"
+  local minutes="${1:-2}"
+  local note="Updates installed, rebooting in ${minutes} minute(s). Save work."
+
+  printf "Scheduling reboot in %s minute(s)...\n" "$minutes"
   osascript -e "display dialog \"$note\" buttons {\"OK\"} with icon caution giving up after 10" >/dev/null 2>&1 || true
-  sudo /sbin/shutdown -r +"$m" "$note" && printf "Reboot scheduled. Cancel with: sudo killall shutdown\n"
+  sudo /sbin/shutdown -r +"$minutes" "$note"
+  printf "Reboot scheduled. Cancel with: sudo killall shutdown\n"
 }
 
 have_update_connectivity() {
   local hosts=(mesu.apple.com swscan.apple.com swcdn.apple.com)
-  for h in "${hosts[@]}"; do
-    curl --silent --head --connect-timeout 3 "https://$h" >/dev/null 2>&1 && return 0
+  local host
+  for host in "${hosts[@]}"; do
+    curl --fail --silent --head --location --connect-timeout 3 "https://${host}" >/dev/null 2>&1 && return 0
   done
   return 1
 }
 
-# zsh only, handles NBSP, locale, spacing, time suffix
+restart_required_in_log() {
+  grep -qiE 'restart (required|needed)|requires .*restart|must .*restart|reboot' "$LOG"
+}
+
+parse_args() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --check-only)
+        CHECK_ONLY=1
+        shift
+        ;;
+      --yes)
+        ASSUME_YES=1
+        shift
+        ;;
+      --reboot-minutes)
+        [[ $# -ge 2 ]] || {
+          printf "--reboot-minutes requires a number\n" >&2
+          exit 1
+        }
+        REBOOT_MINUTES="$2"
+        shift 2
+        ;;
+      --reboot-minutes=*)
+        REBOOT_MINUTES="${1#*=}"
+        shift
+        ;;
+      --help|-h)
+        usage
+        exit 0
+        ;;
+      *)
+        printf "Unknown option: %s\n" "$1" >&2
+        usage >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  [[ "$REBOOT_MINUTES" == <-> ]] || {
+    printf "--reboot-minutes must be an integer\n" >&2
+    exit 1
+  }
+}
+
 get_last_updates() {
-  local current_year; current_year="$(/bin/date '+%Y')"
-  local line name ver dd mm yy year d
+  local current_year line name ver dd mm yy year day_key
+  current_year="$(/bin/date '+%Y')"
 
   printf "%s\n" "$(
     /usr/sbin/softwareupdate --history 2>/dev/null \
@@ -85,54 +173,54 @@ get_last_updates() {
         [[ -z "$line" ]] && continue
         [[ "$line" == Display\ Name* ]] && continue
         [[ "$line" == -* ]] && continue
-
         [[ "$line" != macOS* && "$line" != Mac\ OS* ]] && continue
 
         if [[ "$line" =~ ([0-9]{1,2})[./]([0-9]{1,2})[./]([0-9]{4}) ]]; then
-          dd="${match[1]}"; mm="${match[2]}"; yy="${match[3]}"
+          dd="${match[1]}"
+          mm="${match[2]}"
+          yy="${match[3]}"
           year="$yy"
-          d="$(printf '%04d%02d%02d' "$yy" "$mm" "$dd")"
+          day_key="$(printf '%04d%02d%02d' "$yy" "$mm" "$dd")"
         else
           continue
         fi
 
-        # Strip trailing ", HH:MM:SS" if present
         local pre="${line%%, [0-9][0-9]:[0-9][0-9]:[0-9][0-9]*}"
         ver="${pre##* }"
         name="${pre% $ver}"
         name="${name//  / }"
 
-        [[ "$ver" != [0-9]* ]] && continue
-
-        printf '%s|%s|%s|%s\n' "$d" "$year" "$name" "$ver"
+        [[ "$ver" == [0-9]* ]] || continue
+        printf '%s|%s|%s|%s\n' "$day_key" "$year" "$name" "$ver"
       done \
     | sort -r \
     | {
-        local last_year="" first_of_curr=1 rec key y n v
+        local last_year="" first_current=1 rec y n v
         if ! IFS= read -r rec; then
           printf "No recent macOS updates found.\n"
           exit 0
         fi
         while :; do
-          key="${rec%%|*}"; rec="${rec#*|}"
-          y="${rec%%|*}";  rec="${rec#*|}"
-          n="${rec%%|*}";  v="${rec#*|}"
+          rec="${rec#*|}"
+          y="${rec%%|*}"; rec="${rec#*|}"
+          n="${rec%%|*}"; rec="${rec#*|}"
+          v="$rec"
 
           if [[ "$y" == "$current_year" ]]; then
-            if (( first_of_curr )); then
+            if (( first_current )); then
               print "$y  (current)"
-              print "└─ $n $v"
-              first_of_curr=0
+              print "  - $n $v"
+              first_current=0
             else
-              print "   $n $v"
+              print "  - $n $v"
             fi
           else
             if [[ "$y" != "$last_year" ]]; then
               [[ -n "$last_year" ]] && print ""
               print "$y"
-              print "└─ $n $v"
+              print "  - $n $v"
             else
-              print "   $n $v"
+              print "  - $n $v"
             fi
           fi
           last_year="$y"
@@ -142,57 +230,94 @@ get_last_updates() {
   )"
 }
 
-# ----------------------------
-# Dashboard
-# ----------------------------
-printf "\n----------------------------------------\n"
-printf " macOS System Update Utility\n"
-printf " Version: %s\n" "$VERSION"
-printf " Date:    %s\n" "$NOW"
-printf " Log:     %s\n" "$LOG"
-printf "----------------------------------------\n"
-printf " Recently installed macOS updates:\n\n"
-get_last_updates
-printf "\n----------------------------------------\n\n"
+main() {
+  parse_args "$@"
+  trap cleanup EXIT INT TERM
 
-# ----------------------------
-# Main flow
-# ----------------------------
-section "Validating sudo"
-sudo -v || { printf "Sudo failed.\n"; exit 1; }
-{ while true; do sleep 30; sudo -n true 2>/dev/null || exit; done } >/dev/null 2>&1 &
+  require_command curl
+  require_command perl
+  require_command softwareupdate
+  require_command grep
+  require_command tee
 
-section "Checking Apple servers"
-have_update_connectivity || { printf "Cannot reach Apple servers.\n"; exit 2; }
+  printf "\n----------------------------------------\n"
+  printf " macOS System Update Utility\n"
+  printf " Version: %s\n" "$VERSION"
+  printf " Date:    %s\n" "$NOW"
+  printf " Log:     %s\n" "$LOG"
+  printf "----------------------------------------\n"
+  printf " Recently installed macOS updates:\n\n"
+  get_last_updates
+  printf "\n----------------------------------------\n\n"
 
-section "Checking for updates"
-LIST_OUT="$(/usr/sbin/softwareupdate -l 2>&1 | tee "$LOG")"
-if printf '%s' "$LIST_OUT" | grep -qiE "No new software available|No updates available"; then
-  printf "No updates available.\n\nLog: %s\n" "$LOG"
-  exit 0
-fi
+  section "Checking Apple servers"
+  have_update_connectivity || {
+    printf "Cannot reach Apple update servers.\n"
+    exit 2
+  }
 
-section "Installing updates"
-printf "Installing, full log → %s\n" "$LOG"
-sudo /usr/sbin/softwareupdate --install --all --restart --force --verbose >>"$LOG" 2>&1 &
-pid=$!
-spinner "$pid" "Installing updates..."
-wait "$pid"; code=$?
+  section "Checking for updates"
+  local list_out list_code
+  set +e
+  list_out="$(/usr/sbin/softwareupdate -l 2>&1)"
+  list_code="$?"
+  set -e
+  printf "%s\n" "$list_out" | tee "$LOG"
+  if (( list_code != 0 )) && ! printf '%s' "$list_out" | grep -qiE "No new software available|No updates available"; then
+    printf "\nsoftwareupdate failed while listing updates (code %s).\nLog: %s\n" "$list_code" "$LOG"
+    exit "$list_code"
+  fi
+  if printf '%s' "$list_out" | grep -qiE "No new software available|No updates available"; then
+    printf "\nNo updates available.\nLog: %s\n" "$LOG"
+    exit 0
+  fi
 
-section "Done"
-if [[ $code -eq 0 ]]; then
-  printf "Success.\n"
-else
-  printf "Failed (code %s)\n" "$code"
-fi
+  if (( CHECK_ONLY )); then
+    printf "\nCheck-only mode enabled. No updates were installed.\nLog: %s\n" "$LOG"
+    exit 0
+  fi
 
-if grep -qiE "restart|Restart" "$LOG"; then
-  printf "\nRestart required.\nSchedule in 2 minutes? [Y/n] "
-  read -rk 1 ans || ans="Y"; printf "\n"
-  [[ "$ans" != [Nn] ]] && schedule_graceful_reboot 2
-else
-  printf "No restart needed.\n"
-fi
+  if (( ASSUME_YES == 0 )); then
+    prompt_yes_no $'\nInstall all listed updates now? [y/N] ' "N" || {
+      printf "Installation cancelled.\nLog: %s\n" "$LOG"
+      exit 0
+    }
+  fi
 
-printf "\nLog: %s\n" "$LOG"
-exit $code
+  section "Validating sudo"
+  require_command sudo
+  start_sudo_keepalive
+
+  section "Installing updates"
+  printf "Installing, full log -> %s\n" "$LOG"
+
+  set +e
+  sudo /usr/sbin/softwareupdate --install --all --force --verbose >>"$LOG" 2>&1 &
+  local pid="$!"
+  spinner "$pid" "Installing updates..."
+  wait "$pid"
+  local code="$?"
+  set -e
+
+  section "Done"
+  if [[ "$code" -eq 0 ]]; then
+    printf "Success.\n"
+  else
+    printf "Failed (code %s)\n" "$code"
+  fi
+
+  if restart_required_in_log; then
+    if (( ASSUME_YES )); then
+      schedule_graceful_reboot "$REBOOT_MINUTES"
+    else
+      prompt_yes_no "$(printf '\nRestart required.\nSchedule in %s minute(s)? [Y/n] ' "$REBOOT_MINUTES")" "Y" && schedule_graceful_reboot "$REBOOT_MINUTES"
+    fi
+  else
+    printf "No restart needed.\n"
+  fi
+
+  printf "\nLog: %s\n" "$LOG"
+  exit "$code"
+}
+
+main "$@"

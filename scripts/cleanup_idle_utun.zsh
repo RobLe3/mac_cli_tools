@@ -1,28 +1,53 @@
 #!/usr/bin/env zsh
 #
-# cleanup_idle_utun.zsh  v1.4.1
+# cleanup_idle_utun.zsh  v1.6.0
 #
 # Safely cleans and removes idle or orphaned virtual network interfaces
 # and their Network Services on macOS.
 #
-# Usage,
-#   sudo zsh cleanup_idle_utun.zsh [--dry-run] [--force] [--aggressive] [--nuke-utun] [--busy-threshold BYTES]
-#   sudo zsh cleanup_idle_utun.zsh --version
+# Usage:
+#   zsh cleanup_idle_utun.zsh --dry-run
+#   sudo zsh cleanup_idle_utun.zsh [--force] [--aggressive] [--nuke-utun] [--busy-threshold BYTES] [--yes]
+#   zsh cleanup_idle_utun.zsh --help
+#   zsh cleanup_idle_utun.zsh --version
 #
 
 set -e
 set -u
 set -o pipefail
+export LANG=C
+export LC_ALL=C
 PATH=/usr/sbin:/sbin:/usr/bin:/bin
 
-VERSION="1.4.1"
+VERSION="1.6.0"
 
 [[ -n "${ZSH_VERSION:-}" ]] || { echo "Error, must run with zsh" >&2; exit 1; }
-[[ $EUID -eq 0 ]] || { echo "Error, must be run with sudo or root" >&2; exit 1; }
 
-for c in ifconfig networksetup scutil launchctl awk sed grep cut sort uniq defaults netstat mktemp; do
-  command -v "$c" >/dev/null || { echo "Error, '$c' not found" >&2; exit 1; }
-done
+usage() {
+  cat <<'EOF'
+Usage: cleanup_idle_utun.zsh [options]
+
+Options:
+  --dry-run               Show what would happen without changing interfaces; does not require sudo
+  --force                 Restart configd if non-essential interfaces still remain up
+  --aggressive            Allow handling of secondary enX interfaces and their services
+  --nuke-utun             Allow VPN disconnects and stop common VPN agents before utun cleanup
+  --busy-threshold BYTES  Traffic threshold used to treat an interface as busy
+  --yes                   Skip the confirmation prompt for system-changing actions
+  --version               Show the script version
+  --help                  Show this help text
+
+Recommended:
+  Start with --dry-run before making changes on a production machine.
+EOF
+}
+
+ensure_commands() {
+  local c
+  for c in ifconfig networksetup scutil launchctl awk sed grep cut sort uniq defaults netstat mktemp; do
+    command -v "$c" >/dev/null || { echo "Error, '$c' not found" >&2; exit 1; }
+  done
+}
 
 # Colors, safe under sudo
 autoload -Uz colors 2>/dev/null || true
@@ -38,16 +63,19 @@ dry_run=false
 force=false
 aggressive=false
 nuke_utun=false
+assume_yes=false
 busy_threshold=2048   # bytes per second combined, in plus out
 
 # Args
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --help|-h) usage; exit 0 ;;
     --version) echo "$VERSION"; exit 0 ;;
     --dry-run) dry_run=true; print -r -- "${YELLOW}dry run${RESET}" ;;
     --force) force=true; print -r -- "${YELLOW}force enabled${RESET}" ;;
     --aggressive) aggressive=true; print -r -- "${YELLOW}aggressive enX handling${RESET}" ;;
-    --nuke-utun) nuke_utun=true; print -r -- "${YELLOW}will stop VPN agents for utun cleanup${RESET}" ;;
+    --nuke-utun) nuke_utun=true; print -r -- "${YELLOW}will allow VPN teardown for utun cleanup${RESET}" ;;
+    --yes) assume_yes=true ;;
     --busy-threshold)
       shift
       [[ $# -gt 0 ]] || { echo "Error, --busy-threshold requires number" >&2; exit 1; }
@@ -60,9 +88,42 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+ensure_commands
+
 # Log
-log_file="/var/log/network_cleanup_$(date +%Y%m%d_%H%M%S).log"
+log_dir="${TMPDIR:-/tmp}"
+log_dir="${log_dir%/}/mac-cli-tools-logs"
+mkdir -p "$log_dir"
+log_file="${log_dir}/network_cleanup_$(date +%Y%m%d_%H%M%S).log"
 log(){ echo "$1"; print -r -- "$(date '+%F %T'), $1" >> "$log_file"; }
+
+if [[ "$dry_run" == false && $EUID -ne 0 ]]; then
+  echo "Error, system-changing mode requires sudo or root. Start with --dry-run or rerun with sudo." >&2
+  exit 1
+fi
+
+confirm_changes() {
+  [[ "$dry_run" == true || "$assume_yes" == true ]] && return
+  if [[ ! -t 0 ]]; then
+    echo "Error, refusing to change network state without a confirmation prompt. Re-run with --yes if this is intentional." >&2
+    exit 1
+  fi
+
+  echo ""
+  echo "This script may bring down interfaces, remove mapped services, and restart configd when combined with --force."
+  echo "It will not intentionally disconnect VPNs unless you pass --nuke-utun."
+  printf "Continue? [y/N] "
+  local reply
+  read -rk 1 reply || reply="N"
+  printf "\n"
+  [[ "$reply" == [Yy] ]] || exit 0
+}
+
+log "cleanup_idle_utun.zsh $VERSION"
+log "flags, dry_run=$dry_run force=$force aggressive=$aggressive nuke_utun=$nuke_utun assume_yes=$assume_yes busy_threshold=$busy_threshold"
+log "log file, $log_file"
+[[ "$dry_run" == true && $EUID -ne 0 ]] && log "running in dry-run mode without root privileges"
+confirm_changes
 
 # Essentials
 typeset -a essential=( lo0 en0 awdl0 llw0 )
@@ -70,6 +131,26 @@ is_essential(){ local i="$1"; (( ${essential[(I)$i]} )); }
 is_up(){ ifconfig "$1" 2>/dev/null | grep -q 'flags=.*UP'; }
 has_ip(){ ifconfig "$1" 2>/dev/null | grep -qE '^\s*inet6?\s'; }
 is_en(){ [[ "$1" == en[0-9]* ]]; }
+is_virtual_like(){ [[ "$1" == utun[0-9]* || "$1" == bridge[0-9]* || "$1" == gif[0-9]* || "$1" == stf[0-9]* ]]; }
+should_manage_service_device(){
+  local i="$1"
+  is_essential "$i" && return 1
+  if is_virtual_like "$i"; then
+    return 0
+  fi
+  if is_en "$i" && [[ "$i" != "en0" && "$aggressive" == true ]]; then
+    return 0
+  fi
+  return 1
+}
+skip_active_utun_without_nuke(){
+  local i="$1"
+  if [[ "$i" == utun[0-9]* && "$nuke_utun" == false ]] && { is_up "$i" || has_ip "$i"; }; then
+    log "skip $i because it still looks active; use --nuke-utun only if you intend to tear down VPN-related utun interfaces"
+    return 0
+  fi
+  return 1
+}
 
 # Destroy policy, bridges only, utun down only by design
 can_destroy(){ [[ "$1" == bridge[0-9]* ]]; }
@@ -190,12 +271,17 @@ else
   log "No mapped services found, proceeding on interfaces only."
 fi
 
-# Disconnect VPNs, optional agent stop, second pass
-stop_vpns
-[[ "$nuke_utun" == true ]] && { nuke_agents; sleep 1; stop_vpns; }
+# Optional VPN teardown for utun cleanup, then a second pass
+if [[ "$nuke_utun" == true ]]; then
+  stop_vpns
+  nuke_agents
+  sleep 1
+  stop_vpns
+fi
 
 # Orphan services
 for s d in "${(kv)svc2if}"; do
+  should_manage_service_device "$d" || continue
   if ! ifconfig "$d" >/dev/null 2>&1; then
     log "orphan service \"$s\" → $d"
     remove_service "$s"
@@ -208,6 +294,9 @@ for s d in "${(kv)svc2if}"; do
   is_essential "$d" && { log "skip essential $d"; continue; }
   if is_en "$d" && [[ "$d" != "en0" ]] && [[ "$aggressive" == false ]]; then
     log "skip $d without --aggressive"; continue
+  fi
+  if skip_active_utun_without_nuke "$d"; then
+    continue
   fi
   if is_up "$d" || has_ip "$d"; then
     if is_busy "$d" 1; then log "keep $d, traffic busy"; continue; fi
@@ -227,6 +316,9 @@ for i in "${remain[@]}"; do
   if is_en "$i" && [[ "$i" != "en0" ]] && [[ "$aggressive" == false ]]; then
     log "skip $i without --aggressive"; continue
   fi
+  if skip_active_utun_without_nuke "$i"; then
+    continue
+  fi
   if is_up "$i" || has_ip "$i"; then
     if is_busy "$i" 1; then log "skip $i, traffic busy"; continue; fi
   fi
@@ -237,7 +329,7 @@ done
 
 # Bridge cleanup
 if ifconfig bridge0 >/dev/null 2>&1; then
-  members=( ${(f)"$(ifconfig bridge0 2>/dev/null | awk '/member:/{print $2}')" } )
+  members=( ${(f)"$(ifconfig bridge0 2>/dev/null | awk '/member:/{print $2}')"} )
   sharing_on=false
   if defaults read /Library/Preferences/SystemConfiguration/com.apple.nat NAT 2>/dev/null | grep -q "Enabled = 1"; then sharing_on=true; fi
   if (( ${#members[@]} == 0 )) && [[ "$sharing_on" == false ]]; then
@@ -257,8 +349,13 @@ if [[ "$force" == true && "$dry_run" == false ]]; then
   for i in "${post[@]}"; do is_essential "$i" && continue; is_up "$i" && up_left+=("$i"); done
   if (( ${#up_left} )); then
     log "force restart configd for, ${up_left[*]}"
-    launchctl unload -w /System/Library/LaunchDaemons/com.apple.configd.plist >/dev/null 2>&1 || true
-    launchctl load   -w /System/Library/LaunchDaemons/com.apple.configd.plist >/dev/null 2>&1 || true
+    if launchctl kickstart -k system/com.apple.configd >/dev/null 2>&1; then
+      log "configd restarted with launchctl kickstart"
+    else
+      log "configd kickstart unavailable, falling back to unload/load"
+      launchctl unload -w /System/Library/LaunchDaemons/com.apple.configd.plist >/dev/null 2>&1 || true
+      launchctl load   -w /System/Library/LaunchDaemons/com.apple.configd.plist >/dev/null 2>&1 || true
+    fi
   else
     log "no virtuals remain up, no restart needed"
   fi
@@ -267,4 +364,3 @@ fi
 log "${GREEN}Cleanup complete${RESET}"
 log "Log file, $log_file"
 exit 0
-

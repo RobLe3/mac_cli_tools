@@ -4,6 +4,7 @@
 *.tmp
 *.swp
 
-macbook_usage_dashboard.txt
-thermal_log.txt
+macbook_usage_dashboard*.txt
+thermal_log*.txt
+scutil_details*.txt
 scutil_list_details.txt
